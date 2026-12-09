@@ -17,7 +17,7 @@ from typing import Any, Optional
 import pytest
 
 import agent.transports.codex_app_server_session as session_mod
-from agent.transports.codex_app_server import CodexAppServerTransportError
+from agent.transports.codex_app_server import CodexAppServerError, CodexAppServerTransportError
 from agent.transports.codex_app_server_session import (
     CodexAppServerSession,
     _ServerRequestRouting,
@@ -269,6 +269,104 @@ class TestLifecycle:
         s.close()
         s.close()
         assert client._closed is True
+
+
+@pytest.mark.parametrize("second_text", ["recovered", " \t"])
+def test_empty_turn_retries_once_after_reverting_native_history(second_text):
+    """#163761: retry an empty turn without giving Codex duplicate user input."""
+    client = FakeClient()
+    native_history = ["earlier-turn"]
+    attempts = []
+
+    def request(method, params):
+        if method == "thread/start":
+            return {"thread": {"id": "thread-fake-001"}}
+        if method == "thread/revert":
+            assert params == {"threadId": "thread-fake-001", "beforeTurnId": "attempt-1"}
+            assert native_history.pop() == "attempt-1"
+            return {"thread": {"id": "thread-fake-001"}}
+        assert method == "turn/start"
+        assert params["input"] == [{"type": "text", "text": "hello"}]
+        attempt_id = f"attempt-{len(attempts) + 1}"
+        attempts.append(attempt_id)
+        native_history.append(attempt_id)
+        text = "" if len(attempts) == 1 else second_text
+        client.queue_notification("item/completed", threadId="t", turnId=attempt_id,
+                                  item={"type": "agentMessage", "text": text})
+        client.queue_notification("turn/completed", threadId="t", turn={"id": attempt_id, "status": "completed"})
+        return {"turn": {"id": attempt_id}}
+
+    client._request_handler = request
+    result = make_session(client).run_turn("hello", turn_timeout=5)
+
+    assert attempts == ["attempt-1", "attempt-2"]
+    assert native_history == ["earlier-turn", "attempt-2"]
+    assert result.turn_id == "attempt-2"
+    if second_text.strip():
+        assert result.error is None
+        assert result.projected_messages == [{"role": "assistant", "content": "recovered"}]
+    else:
+        assert result.error and "no assistant response" in result.error
+        assert result.projected_messages == []
+
+
+@pytest.mark.parametrize("revert_outcome", ["unsupported", "wrong-thread", "cancelled"])
+def test_empty_turn_is_not_resent_without_confirmed_revert(revert_outcome):
+    client = FakeClient()
+    session = make_session(client)
+
+    def request(method, _params):
+        if method == "thread/start":
+            return {"thread": {"id": "thread-fake-001"}}
+        if method == "thread/revert":
+            if revert_outcome == "unsupported":
+                raise CodexAppServerError(-32601, "Method not found")
+            if revert_outcome == "cancelled":
+                session.request_interrupt()
+            thread_id = "other-thread" if revert_outcome == "wrong-thread" else "thread-fake-001"
+            return {"thread": {"id": thread_id}}
+        assert method == "turn/start"
+        client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed"})
+        return {"turn": {"id": "turn-fake-001"}}
+
+    client._request_handler = request
+    result = session.run_turn("hello", turn_timeout=5)
+
+    assert [method for method, _ in client.requests] == ["thread/start", "turn/start", "thread/revert"]
+    assert result.interrupted is (revert_outcome == "cancelled")
+    assert bool(result.error) is (revert_outcome != "cancelled")
+
+
+def test_blank_agent_message_does_not_erase_the_completed_reply():
+    client = FakeClient()
+    for text in ("completed reply", "  "):
+        client.queue_notification("item/completed", threadId="t", turnId="tu1",
+                                  item={"type": "agentMessage", "text": text})
+    client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed"})
+
+    result = make_session(client).run_turn("hello", turn_timeout=5)
+
+    assert result.final_text == "completed reply"
+    assert result.projected_messages == [{"role": "assistant", "content": "completed reply"}]
+    assert [method for method, _ in client.requests] == ["thread/start", "turn/start"]
+
+
+@pytest.mark.parametrize("tool_completed", [False, True])
+def test_empty_reply_does_not_replay_a_started_tool(tool_completed):
+    client = FakeClient()
+    item = {"type": "commandExecution", "id": "fixture-tool", "command": "echo fixture", "exitCode": 0}
+    client.queue_notification("item/started", threadId="t", turnId="tu1", item=item)
+    if tool_completed:
+        client.queue_notification("item/completed", threadId="t", turnId="tu1", item=item)
+    client.queue_notification("item/completed", threadId="t", turnId="tu1",
+                              item={"type": "agentMessage", "text": "  "})
+    client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed"})
+
+    result = make_session(client).run_turn("hello", turn_timeout=5)
+
+    assert [method for method, _ in client.requests] == ["thread/start", "turn/start"]
+    assert bool(result.error) is not tool_completed
+    assert [row["role"] for row in result.projected_messages] == (["assistant", "tool"] if tool_completed else [])
 
 
 # ---- turn loop ----
@@ -935,9 +1033,8 @@ class TestSessionRetirement:
             turn={"id": "tu1", "status": "completed", "error": None},
         )
         s = make_session(client)
-        # Clock: deadline arm, tool item at 999.0, then every later poll sits
-        # well past the 0.15s quiet threshold until turn/completed is drained.
-        monotonic_values = itertools.chain([1000.0, 999.0, 999.0, 999.0], itertools.repeat(1000.2))
+        # Each poll advances beyond the quiet threshold without reaching the turn deadline.
+        monotonic_values = itertools.count(1000.0, 0.25)
         with caplog.at_level(logging.WARNING, logger=session_mod.logger.name), patch.object(
             session_mod.time,
             "monotonic",
@@ -1225,6 +1322,7 @@ def test_only_current_turn_progress_reaches_hermes_activity_clock():
     client.queue_notification("item/agentMessage/delta", threadId="t", turnId="tu1", delta="current")
     client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed"})
     result = make_session(client, on_event=make_codex_app_server_event_bridge(agent)).run_turn("work", turn_timeout=2)
-    assert result.error is None and not result.interrupted
+    assert not result.interrupted
+    assert not any(method == "thread/revert" for method, _ in client.requests)
     assert agent._turn_liveness_activity_generation == generation + 1
     assert agent._last_activity_desc == "codex app-server: item/agentMessage/delta"

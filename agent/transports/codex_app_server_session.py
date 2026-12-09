@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _STDERR_TAIL_LINES = 12  # stderr tail on generic errors: legible, yet enough for a config/auth diagnostic
 _TIER_UNKNOWN = object()  # thread resumed: the tier it carries is not known
+_EMPTY_TURN_ERROR = "Codex app-server returned no assistant response."
 
 # Hermes' tools.terminal.security_mode -> Codex permissions profile id.
 # Missing config -> workspace-write (Codex's own default).
@@ -58,6 +59,10 @@ class TurnResult:
     compacted: bool = False
     # Codex likely wedged (turn timeout, dead subprocess, token refresh failure): caller respawns next turn.
     should_retire: bool = False
+    previous_empty_attempt: Optional[TurnResult] = None
+    empty_completion: bool = False
+    _revertible: bool = False
+    _saw_work: bool = False
 
 
 # Some codex versions stream ``<turn_aborted>`` as raw agentMessage text when an
@@ -252,6 +257,7 @@ class CodexAppServerSession:
         self._thread_id: Optional[str] = None
         self._interrupt_event = threading.Event()
         self._active_turn_id: Optional[str] = None
+        self._active_turn_steer_requested = False
         self._active_turn_lock = threading.Lock()
         # In-progress fileChange items by id (item/started -> item/completed):
         # approval params don't carry the changeset, so this feeds the prompt summary.
@@ -336,8 +342,10 @@ class CodexAppServerSession:
             return False
         with self._active_turn_lock:
             turn_id, thread_id, client = self._active_turn_id, self._thread_id, self._client
-        if not turn_id or not thread_id or client is None:
-            return False
+            if not turn_id or not thread_id or client is None:
+                return False
+            # The server may accept the steer before its echo arrives. Don't revert that turn.
+            self._active_turn_steer_requested = True
         try:
             response = client.request(
                 "turn/steer",
@@ -391,10 +399,11 @@ class CodexAppServerSession:
         result.thread_id = self._thread_id
         return True
 
-    def _request_for(self, result: TurnResult, method: str, params: dict, label: str) -> Optional[dict]:
+    def _request_for(self, result: TurnResult, method: str, params: dict, label: str, *,
+                     timeout: float = 10) -> Optional[dict]:
         """Issue ``method``; on failure fill ``result.error`` and return None. A timeout always retires."""
         try:
-            return self._client.request(method, params, timeout=10)
+            return self._client.request(method, params, timeout=timeout)
         except CodexAppServerTransportError as exc:
             self._retire(result, self._format_error_with_stderr(f"{label} failed", exc))
         except CodexAppServerError as exc:
@@ -435,6 +444,7 @@ class CodexAppServerSession:
                 logger.debug("on_event callback raised", exc_info=True)
         _apply_accounting_notification(result, note)
         self._track_pending_file_change(note)
+        result._saw_work |= _notification_has_turn_work(note)
         projection = projector.project(note)
         if projection.messages:
             result.projected_messages.extend(projection.messages)
@@ -469,26 +479,77 @@ class CodexAppServerSession:
         (#112928). Only subprocess death or ``turn_timeout`` retires the session.
         """
         result = TurnResult()
-        if self._start_for(result):
-            # Do not clear first: a hard stop arriving during ensure_started() must
-            # be honored before launching a Codex turn.
+        try:
+            if not self._start_for(result):
+                return result
             if self._interrupt_event.is_set():
                 result.interrupted = True
-            else:
-                input_items, result.submitted_user_text = _build_turn_input(user_input)
-                params: dict[str, Any] = {"threadId": self._thread_id, "input": input_items}
-                if model:
-                    params["model"] = model
-                if reasoning_effort is not None:
-                    params["effort"] = reasoning_effort
-                if service_tier != self._service_tier_sent:
-                    params["serviceTier"] = service_tier
-                ts = self._request_for(result, "turn/start", params, "turn/start")
-                if ts is not None:
-                    self._service_tier_sent = service_tier
-                    self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout, post_tool_quiet_timeout)
-        self._interrupt_event.clear()
-        return result
+                return result
+            input_items, result.submitted_user_text = _build_turn_input(user_input)
+            params: dict[str, Any] = {"threadId": self._thread_id, "input": input_items}
+            if model:
+                params["model"] = model
+            if reasoning_effort is not None:
+                params["effort"] = reasoning_effort
+            if service_tier != self._service_tier_sent:
+                params["serviceTier"] = service_tier
+            deadline = time.monotonic() + turn_timeout
+            polling = (notification_poll_timeout, post_tool_quiet_timeout)
+            self._start_and_drive_turn(result, params, service_tier, deadline, polling)
+            if self._revert_empty_turn(result, deadline):
+                retry = TurnResult(thread_id=result.thread_id, submitted_user_text=result.submitted_user_text)
+                logger.info("Codex app-server returned an empty turn; retrying once after reverting it")
+                if self._start_and_drive_turn(retry, params, service_tier, deadline, polling):
+                    retry.previous_empty_attempt = result
+                    result = retry
+                else:
+                    result.interrupted, result.error = retry.interrupted, retry.error
+            if result.empty_completion and not result.error and not result.interrupted:
+                result.error = _EMPTY_TURN_ERROR
+            return result
+        finally:
+            self._interrupt_event.clear()
+
+    def _start_and_drive_turn(self, result: TurnResult, params: dict, service_tier: str | None,
+                              deadline: float, polling: tuple[float, float]) -> bool:
+        """Return whether a turn/start was attempted, even if the handshake failed."""
+        if self._interrupt_event.is_set():
+            result.interrupted = True
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result.error = _EMPTY_TURN_ERROR
+            return False
+        started = self._request_for(result, "turn/start", params, "turn/start", timeout=min(10, remaining))
+        if started is not None:
+            self._service_tier_sent = service_tier
+            self._run_started_turn(result, started, max(0, deadline - time.monotonic()), *polling)
+        return True
+
+    def _revert_empty_turn(self, result: TurnResult, deadline: float) -> bool:
+        if not result._revertible or result._saw_work or result.error or result.interrupted or result.should_retire:
+            return False
+        if self._interrupt_event.is_set():
+            result.interrupted = True
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        # The Codex thread is authoritative. Resending without a confirmed revert
+        # would append our user's input twice. Never guess with a count-based rollback.
+        reverted = self._request_for(result, "thread/revert", {
+            "threadId": result.thread_id, "beforeTurnId": result.turn_id,
+        }, "empty turn could not be reverted", timeout=min(10, remaining))
+        if reverted is None:
+            return False
+        thread = reverted.get("thread")
+        if not isinstance(thread, dict) or thread.get("id") != result.thread_id:
+            result.error = "Codex app-server did not confirm reverting the empty turn; not retrying."
+            return False
+        if self._interrupt_event.is_set():
+            result.interrupted = True
+            return False
+        return True
 
     def _run_started_turn(
         self, result: TurnResult, ts: dict, turn_timeout: float, notification_poll_timeout: float,
@@ -500,6 +561,7 @@ class CodexAppServerSession:
         result.turn_id = (ts.get("turn") or {}).get("id")
         with self._active_turn_lock:
             self._active_turn_id = result.turn_id
+            self._active_turn_steer_requested = False
         # Post-tool quiet timer: armed on each tool completion, cleared by any other activity.
         # Observability only — it never interrupts or retires (see run_turn docstring).
         last_tool_completion_at: Optional[float] = None
@@ -531,6 +593,7 @@ class CodexAppServerSession:
                 if proj.is_tool_iteration:
                     last_tool_completion_at = time.monotonic()
                 turn_complete = turn_complete or aborted
+            result._saw_work = True
             self._handle_server_request(sreq)
             # An approval round-trip is live signal — don't let it trip the quiet warning.
             last_tool_completion_at = None
@@ -550,6 +613,10 @@ class CodexAppServerSession:
             if turn_status and turn_status not in {"completed", "interrupted"} and turn_obj.get("error"):
                 err_msg = _format_responses_error(turn_obj["error"], str(turn_status))
                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)
+            if turn_status == "interrupted":
+                result.interrupted = True
+            if turn_status == "completed" and not turn_obj.get("error"):
+                _record_empty_completion(result, note, turn_obj.get("items") or [])
             return True
 
         self._drive_turn(
@@ -558,6 +625,7 @@ class CodexAppServerSession:
             on_note=on_note, accept_final_text_at_deadline=True,
         )
         with self._active_turn_lock:
+            result._saw_work |= self._active_turn_steer_requested
             self._active_turn_id = None
 
     def _drive_turn(
@@ -797,6 +865,39 @@ def _summarize_file_changes(raw_changes: list) -> str:
     if len(paths) > 3:
         preview += f", +{len(paths) - 3} more"
     return f"{counts}: {preview}" if preview else counts
+
+
+def _record_empty_completion(result: TurnResult, note: dict, terminal_items: list) -> None:
+    if result.final_text.strip() or result.tool_iterations:
+        return
+    result.empty_completion = True
+    result._saw_work |= any(_item_has_turn_work(item) for item in terminal_items)
+    user_rows = [row.get("content") for row in result.projected_messages if row.get("role") == "user"]
+    result._saw_work |= bool(user_rows and user_rows != [result.submitted_user_text])
+    result._revertible = (bool(result.thread_id and result.turn_id)
+                          and _notification_scope_ids(note) == (result.thread_id, result.turn_id))
+
+
+def _item_has_turn_work(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return True
+    kind = item.get("type")
+    if kind == "agentMessage":
+        return bool((item.get("text") or "").strip())
+    # Unknown item types are not proof of an empty turn.
+    return kind not in {"userMessage", "reasoning"}
+
+
+def _notification_has_turn_work(note: dict) -> bool:
+    method = note.get("method")
+    params = note.get("params") or {}
+    if method in {"item/started", "item/completed"}:
+        return _item_has_turn_work(params.get("item"))
+    if method == "item/agentMessage/delta":
+        return bool((params.get("delta") or "").strip())
+    if method and method.startswith("item/reasoning/"):
+        return False
+    return method == "thread/compacted" or bool(method and method.startswith("item/"))
 
 
 def _apply_accounting_notification(result: TurnResult, note: dict) -> None:

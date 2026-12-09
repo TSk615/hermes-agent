@@ -75,6 +75,8 @@ class CodexEventProjector:
 
     def _project_agent_message(self, item: dict) -> ProjectionResult:
         text = item.get("text") or ""
+        if not text.strip():
+            return ProjectionResult()
         return ProjectionResult(messages=[self._assistant_message(text)], final_text=text)
 
     @staticmethod

@@ -176,6 +176,7 @@ REQUEST_PARAMS: dict[str, Spec] = {
                                   "sessionStartSource": nullable(enum("startup", "clear")),
                                   "threadSource": nullable(STR)}),
     "thread/resume": obj({"threadId": STR}, _THREAD_SETTINGS),
+    "thread/revert": obj({"threadId": STR, "beforeTurnId": STR}),
     "turn/start": obj({"threadId": STR, "input": array(USER_INPUT)}, {
         "approvalPolicy": _ASK_FOR_APPROVAL, "approvalsReviewer": _THREAD_SETTINGS["approvalsReviewer"],
         "clientUserMessageId": nullable(STR), "cwd": nullable(STR), "effort": nullable(STR), "model": nullable(STR),
@@ -393,6 +394,20 @@ class FakeAppServer:
         self.thread_id = thread_id
         self.send({"id": rid, "result": self._thread_response(thread_id, data)})
 
+    def _thread_revert(self, rid: Any, params: dict) -> None:
+        data = self.store.load()
+        thread_id = params["threadId"]
+        thread = data["threads"].get(thread_id)
+        turns = thread["turns"] if thread else []
+        index = next((i for i, turn in enumerate(turns) if turn["id"] == params["beforeTurnId"]), None)
+        if index is None:
+            self.error(rid, "unknown revert anchor")
+            return
+        thread["turns"] = turns[:index]
+        self.store.save(data)
+        self.send({"id": rid, "result": {"thread": {**self._thread_payload(thread_id, data), "turns": []},
+                                       "itemsBackwardsCursor": None, "turnsBackwardsCursor": None}})
+
     def _turn_start(self, rid: Any, params: dict) -> None:
         data = self.store.load()
         thread_id = params["threadId"]
@@ -430,7 +445,8 @@ class FakeAppServer:
 
     _HANDLERS: dict[str, Callable[..., None]] = {
         "initialize": _initialize, "thread/start": _thread_start, "thread/resume": _thread_resume,
-        "turn/start": _turn_start, "turn/interrupt": _turn_interrupt, "turn/steer": _turn_steer,
+        "thread/revert": _thread_revert, "turn/start": _turn_start, "turn/interrupt": _turn_interrupt,
+        "turn/steer": _turn_steer,
         "thread/compact/start": _compact_start,
     }
 

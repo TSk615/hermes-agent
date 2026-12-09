@@ -23,6 +23,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.stream_diag import buffer_connect_exhausted_notice
+from agent.turn_failure_copy import stamp_failure
 from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger(__name__)
@@ -150,7 +151,7 @@ def _queue_token_counts(agent, fail_msg: str, *fail_extra: Any, counts: Callable
         logger.debug(fail_msg, agent.session_id, *fail_extra, exc)
 
 
-def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]:
+def _record_codex_app_server_usage(agent, turn, messages=None, *, track_context: bool = True) -> dict[str, Any]:
     """Translate Codex app-server token usage into Hermes accounting. Prompt bucket = uncached + cached
     + cache-write input; a turn with no usage still counts as one API call.
     ``messages`` (the transcript mirror) lets real usage anchor the next preflight: this runtime bypasses
@@ -158,7 +159,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     estimate grows monotonically and hermes-mode fires thread compaction on tiny threads (#100381)."""
     agent.session_api_calls += 1
     usage = getattr(turn, "token_usage_last", None)
-    compressor = getattr(agent, "context_compressor", None)
+    compressor = getattr(agent, "context_compressor", None) if track_context else None
 
     def billing(**extra):
         return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1, **extra)
@@ -746,6 +747,21 @@ def _persist_projected_messages(agent, turn, messages: list[dict[str, Any]]) -> 
     return flush_ok is True
 
 
+def _account_codex_turn(agent, turn, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    previous = getattr(turn, "previous_empty_attempt", None)
+    # The reverted attempt was still billable, but its prompt is not the latest context.
+    first = _record_codex_app_server_usage(agent, previous, track_context=False) if previous is not None else {}
+    usage = _record_codex_app_server_usage(agent, turn, messages=messages)
+    if not first:
+        return usage
+    for field in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens",
+                  "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd"):
+        earlier, later = first.get(field), usage.get(field)
+        if earlier is not None:
+            usage[field] = earlier if later is None else earlier + later
+    return usage
+
+
 def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_user_message: Any,
                        should_review_memory: bool, final_response: Any) -> dict[str, Any]:
     """Post-turn bookkeeping mirroring the chat_completions loop; returns usage fields.
@@ -753,7 +769,7 @@ def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_
     # run_conversation() already bumped _turns_since_memory / _user_turn_count; only _iters_since_skill is ours.
     agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
-    usage_result = _record_codex_app_server_usage(agent, turn, messages=messages)
+    usage_result = _account_codex_turn(agent, turn, messages)
     # Skill nudge check AFTER iters were incremented (same as chat_completions).
     should_review_skills = (0 < agent._skill_nudge_interval <= agent._iters_since_skill
                             and "skill_manage" in agent.valid_tool_names)
@@ -835,11 +851,15 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
         final_response=reply["final_response"],
     )
-    return _turn_result(
-        interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
+    result = _turn_result(
+        interrupt, messages, api_calls=1 + int(getattr(turn, "previous_empty_attempt", None) is not None),
+        completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
         agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id, **reply, **usage_result,
     )
+    if getattr(turn, "empty_completion", False) is True and not turn.interrupted:
+        stamp_failure(result, "empty_response", retryable=False)
+    return result
 
 
 def _turn_result(interrupt: tuple[bool, Any], messages: list[dict[str, Any]], *, api_calls: int, completed: bool,

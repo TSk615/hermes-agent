@@ -7,6 +7,7 @@ Hermes must answer (approval in single-query mode, permissions) plus process-tre
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -152,3 +153,35 @@ def test_cli_exit_reaps_app_server_descendants(runs):
     with known_gate(KNOWN, "orphan", raises=KnownSymptom):
         wait_until(lambda: not pid_alive(children[0]), 3.0,
                    f"app-server descendant {children[0]} to be reaped after CLI exit", error=KnownSymptom)
+
+
+@pytest.mark.parametrize("reply", ["RECOVERED", " \t "])
+def test_empty_turn_retry_keeps_one_user_turn_in_both_stores(tmp_path, reply):
+    """#163761: retry once without writing duplicate input or a blank assistant row."""
+    turns = [{"steps": [{"kind": "message", "text": text}, {"kind": "usage", "input": tokens, "output": 10}]}
+             for text, tokens in (("", 100), (reply, 200))]
+    run = run_codex_scenario(tmp_path, turns=turns, runs=[{"prompt": "one user turn", "args": ["--format", "stream-json"]}])
+    try:
+        run.fake.assert_wire_clean()
+        assert len(run.fake.requests("turn/start")) == 2
+        assert len(run.fake.requests("thread/revert")) == 1
+        (thread,) = run.fake.threads().values()
+        assert len(thread["turns"]) == 1
+        assert [i["type"] for i in thread["turns"][0]["items"]].count("userMessage") == 1
+        rows = messages(run.home, run.session_id)
+        assert [row["content"] for row in rows if row["role"] == "user"] == ["one user turn"]
+        assistant = [row for row in rows if row["role"] == "assistant"]
+        assert all(row["content"] and row["content"].strip() for row in assistant)
+        result = run.results[0]
+        (terminal,) = (event for event in map(json.loads, result.stdout.splitlines()) if event["type"] == "result")
+        assert terminal["exit_code"] == result.returncode
+        assert terminal["tokens"]["total"] == 320
+        if reply.strip():
+            assert [row["content"] for row in assistant] == [reply]
+            assert result.returncode == 0 and reply in terminal["text"], result.describe()
+        else:
+            # The ordinary failure closer may write a user-visible notice, not a model reply.
+            assert all(row["display_kind"] == "failed_turn" for row in assistant)
+            assert result.returncode != 0, result.describe()
+    finally:
+        run.cleanup()
